@@ -1,3 +1,7 @@
 .venv/
 __pycache__/
 *.pyc
+
+# runtime output, contains live cookies and page dumps
+out.json
+cf_failure.html
