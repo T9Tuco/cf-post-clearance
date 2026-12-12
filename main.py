@@ -38,7 +38,7 @@ from zendriver.cdp.fetch import (
     RequestPaused,
     RequestStage,
 )
-from zendriver.cdp.network import Cookie, ResourceType, T_JSON_DICT
+from zendriver.cdp.network import T_JSON_DICT, ResourceType
 from zendriver.core.connection import Connection, ProtocolException
 
 BUILD = "cf-post-clearance build 13"
@@ -204,7 +204,9 @@ class CloudflareSolver:
         extra_headers: Dict[str, str],
         humanize: bool,
     ) -> None:
-        config = zendriver.Config(headless=headless)
+        config = zendriver.Config(
+            headless=headless, browser_executable_path=browser_path
+        )
         # no --user-agent: the override is applied per target below, together
         # with matching client hints
         config.add_argument("--disable-blink-features=AutomationControlled")
@@ -217,11 +219,6 @@ class CloudflareSolver:
             config.add_argument("--no-sandbox")
         if proxy is not None:
             config.add_argument(f"--proxy-server={proxy.url}")
-        if browser_path:
-            try:
-                config.browser_path = browser_path
-            except AttributeError:
-                pass
 
         self._user_agent = user_agent
         self._proxy = proxy
@@ -712,7 +709,7 @@ def main() -> None:
         help="user agent (default: the fixed Chrome 83 string)",
     )
     parser.add_argument(
-        "-p", "--proxy", help="HTTP proxy URL (default: $HTTPS_PROXY / $HTTP_PROXY)"
+        "-p", "--proxy", help="http/https/socks4/socks5 proxy URL (default: $HTTPS_PROXY / $HTTP_PROXY)"
     )
     parser.add_argument("--proxy-auth", metavar="USER:PASS", help="proxy credentials")
     parser.add_argument(
