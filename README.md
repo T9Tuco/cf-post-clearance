@@ -1,5 +1,8 @@
 # cf-post-clearance
 
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
 Obtain a Cloudflare `cf_clearance` cookie from endpoints that only answer to **POST**.
 
 A rewrite of [Xewdy444/CF-Clearance-Scraper](https://github.com/Xewdy444/CF-Clearance-Scraper). The upstream project navigates with GET. This version issues the document request as a real POST with a configurable body, optionally through an HTTP or SOCKS proxy.
@@ -22,6 +25,7 @@ A rewrite of [Xewdy444/CF-Clearance-Scraper](https://github.com/Xewdy444/CF-Clea
 - [Troubleshooting](#troubleshooting)
 - [Limitations](#limitations)
 - [Internals](#internals)
+- [Differences from upstream](#differences-from-upstream)
 - [Credits and license](#credits-and-license)
 
 ## How it works
@@ -50,7 +54,7 @@ all three of these must stay identical:
 **Requirements:** Python 3.10+, Google Chrome or Chromium
 
 ```sh
-git clone <your-repo-url> cf-post-clearance
+git clone https://github.com/T9Tuco/cf-post-clearance.git
 cd cf-post-clearance
 
 python -m venv .venv
@@ -66,6 +70,21 @@ Verify the installation:
 
 > Always use the interpreter inside the virtual environment. On PEP 668 systems
 > (e.g. Arch), a bare `pip install` fails with `externally-managed-environment`.
+
+### Docker
+
+The image ships with Chromium, so only Docker is needed:
+
+```sh
+git clone https://github.com/T9Tuco/cf-post-clearance.git
+cd cf-post-clearance
+
+docker build -t cf-post-clearance .
+docker run --rm cf-post-clearance -X GET https://sergiodemo.com/security/challenge/legacy-challenge
+```
+
+To keep the result file, mount a directory:
+`docker run --rm -v "$PWD/output:/output" cf-post-clearance -f /output/out.json <URL>`
 
 ## Quick start
 
@@ -88,7 +107,7 @@ POST a JSON body through a proxy and save the result:
 ### Reading the output
 
 ```text
-[14:58:17] [INFO] cf-post-clearance build 9
+[14:58:17] [INFO] cf-post-clearance build 13
 [14:58:17] [INFO] Launching headless browser...
 [14:58:17] [INFO] Proxy: http://proxy.example:8080 (with auth)
 [14:58:17] [INFO] POST https://target.example/api/search (12 byte body)...
@@ -105,7 +124,7 @@ POST a JSON body through a proxy and save the result:
 
 ## Options
 
-`URL` is the only required, positional argument.
+`URL` is the only positional argument. It is required unless `--check-proxy` is used.
 
 ### Request
 
@@ -125,6 +144,7 @@ POST a JSON body through a proxy and save the result:
 |-------------------|-------------------------------------------------------|
 | `-p`, `--proxy`   | `http`, `https`, `socks4` or `socks5` proxy URL       |
 | `--proxy-auth`    | `USER:PASS`; overrides credentials in the URL         |
+| `--check-proxy`   | Test the proxy, report the exit IP and exit           |
 | `--disable-http2` | Disable HTTP/2                                        |
 | `--disable-http3` | Disable HTTP/3 (QUIC)                                 |
 
@@ -167,6 +187,15 @@ POST a JSON body through a proxy and save the result:
 Without `-p`, the tool falls back to `$HTTPS_PROXY`, then `$HTTP_PROXY`.
 Pass `-p` explicitly if you need a predictable exit IP.
 
+Check a proxy before using it:
+
+```sh
+.venv/bin/python main.py -p http://user:pass@proxy.example:8080 --check-proxy
+```
+
+Chrome does not support username/password authentication for SOCKS proxies.
+Use an HTTP(S) proxy if credentials are required.
+
 Proxies that intercept TLS need their CA installed in the browser profile.
 
 ### Local test with tinyproxy
@@ -184,6 +213,11 @@ sudo systemctl start tinyproxy
 ```
 
 ## Output and reuse
+
+> [!CAUTION]
+> The result file and the log contain live session cookies, and the file also stores
+> the request body and your extra headers (including any `Authorization` value).
+> Don't commit or share them.
 
 With `-f`, results are grouped by cookie domain:
 
@@ -247,9 +281,20 @@ On failure, the page is saved to `cf_failure.html`. Check it first.
 | Challenge | zendriver's `Tab.verify_cf()` |
 | Response status | `Network.responseReceived` for the target document |
 
+## Differences from upstream
+
+| | [CF-Clearance-Scraper](https://github.com/Xewdy444/CF-Clearance-Scraper) | cf-post-clearance |
+|---|---|---|
+| Navigation | GET | POST (or any method) with body and extra headers |
+| Proxy check | no | `--check-proxy` |
+| curl command | yes | yes |
+| Wget / aria2 commands | yes | no |
+
+If the endpoint you work with answers to GET, use the upstream project.
+
 ## Credits and license
 
-- [Xewdy444/CF-Clearance-Scraper](https://github.com/Xewdy444/CF-Clearance-Scraper): original approach
+- [Xewdy444/CF-Clearance-Scraper](https://github.com/Xewdy444/CF-Clearance-Scraper) by Xewdy: the original project this is rewritten from
 - [cdpdriver/zendriver](https://github.com/cdpdriver/zendriver): CDP driver and Cloudflare helper
 
-Same license as the upstream project. Include its `LICENSE` file when redistributing.
+Released under the [MIT License](LICENSE).
