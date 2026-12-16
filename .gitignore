@@ -5,3 +5,4 @@ __pycache__/
 # runtime output, contains live cookies and page dumps
 out.json
 cf_failure.html
+cf_result.html

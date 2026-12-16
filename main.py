@@ -38,12 +38,30 @@ from zendriver.cdp.fetch import (
     RequestPaused,
     RequestStage,
 )
-from zendriver.cdp.network import T_JSON_DICT, ResourceType
+from zendriver.cdp.network import ResourceType, T_JSON_DICT
 from zendriver.core.connection import Connection, ProtocolException
 
-BUILD = "cf-post-clearance build 13"
+BUILD = "cf-post-clearance build 20"
 
-# Tried in order; the first one that loads is enough to prove the tunnel works.
+# False shows the browser window. --headed overrides this without editing.
+HEADLESS = True
+
+# True leaves the browser open after the run until Enter is pressed.
+KEEP_OPEN = True
+
+# How long to wait for a challenge marker after the navigation.
+CHALLENGE_GRACE = 15.0
+
+CHALLENGE_MARKERS = (
+    "__shims.js",
+    "cf-please-wait",
+    "challenge-platform",
+    "cdn-cgi/challenge-platform",
+    "challenge-running",
+    "challenge-error-text",
+    "_cf_chl_opt",
+)
+
 TRACE_URLS = (
     "https://1.1.1.1/cdn-cgi/trace",
     "https://cloudflare.com/cdn-cgi/trace",
@@ -54,6 +72,15 @@ DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; ) AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/83.0.4103.97 Safari/537.36,gzip(gfe)"
 )
+
+# Makes the navigation look like an XHR so API-side WAF rules behave.
+API_MODE_HEADERS = {
+    "Accept": "application/json, text/plain, */*",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Site": "same-site",
+    "X-Requested-With": "XMLHttpRequest",
+}
 
 _UA_VERSION_RE = re.compile(r"Chrome/(\d+)\.(\d+)\.(\d+)\.(\d+)")
 _HOP_HEADERS = {"content-length", "host", "connection"}
@@ -183,6 +210,10 @@ def literal_pattern(url: str) -> str:
     return url.replace("\\", "\\\\").replace("*", "\\*").replace("?", "\\?")
 
 
+def snippet(text: str, limit: int = 400) -> str:
+    return " ".join(text.split())[:limit]
+
+
 # --------------------------------------------------------------------------- #
 # Solver
 # --------------------------------------------------------------------------- #
@@ -203,12 +234,11 @@ class CloudflareSolver:
         content_type: str,
         extra_headers: Dict[str, str],
         humanize: bool,
+        keep_open: bool,
     ) -> None:
         config = zendriver.Config(
             headless=headless, browser_executable_path=browser_path
         )
-        # no --user-agent: the override is applied per target below, together
-        # with matching client hints
         config.add_argument("--disable-blink-features=AutomationControlled")
 
         if not http2:
@@ -228,6 +258,7 @@ class CloudflareSolver:
         self._extra_headers = extra_headers
         self._timeout = timeout
         self._humanize = humanize
+        self._keep_open = keep_open
         self._post_issued = False
         self._target = ""
         self._prepare: Optional[Callable[[Any], Any]] = None
@@ -244,6 +275,9 @@ class CloudflareSolver:
         return self
 
     async def __aexit__(self, *_: Any) -> None:
+        if self._keep_open:
+            logging.debug("browser left open")
+            return
         await self.driver.stop()
 
     # -- CDP handlers ------------------------------------------------------- #
@@ -291,17 +325,22 @@ class CloudflareSolver:
 
             self._post_issued = True
 
-            headers = [
-                (name, value)
-                for name, value in request.headers.items()
-                if name.lower() not in _HOP_HEADERS
-            ]
+            merged: Dict[str, str] = {}
+            for name, value in request.headers.items():
+                if name.lower() in _HOP_HEADERS:
+                    continue
+                merged[name] = value
+
+            # our headers win, case-insensitively
             for name, value in self._extra_headers.items():
-                headers.append((name, value))
+                for existing in [k for k in merged if k.lower() == name.lower()]:
+                    merged.pop(existing)
+                merged[name] = value
+
             if self._content_type and not any(
-                n.lower() == "content-type" for n, _ in headers
+                k.lower() == "content-type" for k in merged
             ):
-                headers.append(("Content-Type", self._content_type))
+                merged["Content-Type"] = self._content_type
 
             logging.debug(
                 "Rewriting navigation to %s %s (%d byte body)",
@@ -309,6 +348,8 @@ class CloudflareSolver:
                 request.url,
                 len(self._body),
             )
+            if logging.getLogger().isEnabledFor(logging.DEBUG):
+                logging.debug("Headers: %s", sorted(merged))
 
             await tab.send(
                 cdp.fetch.continue_request(
@@ -320,7 +361,7 @@ class CloudflareSolver:
                         if self._method not in ("GET", "HEAD")
                         else None
                     ),
-                    headers=[HeaderEntry(name=n, value=v) for n, v in headers],
+                    headers=[HeaderEntry(name=n, value=v) for n, v in merged.items()],
                 )
             )
         except ProtocolException as error:
@@ -328,7 +369,6 @@ class CloudflareSolver:
 
     # -- browser setup ------------------------------------------------------ #
     def _install_user_agent_override(self) -> None:
-        """Apply our UA and client hints to every target, iframes included."""
         metadata = build_user_agent_metadata(self._user_agent)
         user_agent = self._user_agent
 
@@ -368,11 +408,6 @@ class CloudflareSolver:
             tab.add_handler(AuthRequired, self._on_auth_required)
 
     async def _enable_fetch(self) -> None:
-        """Arm interception and proxy-auth handling for the current target.
-
-        Auth handling has to be live while the navigation runs, otherwise the
-        browser meets the 407 with nobody to answer it.
-        """
         self._add_handlers()
         tab = self.driver.main_tab
 
@@ -396,7 +431,6 @@ class CloudflareSolver:
         self._fetch_active = True
 
     async def _rearm_fetch(self) -> None:
-        """Point the interception pattern at the current target."""
         if self._fetch_active:
             try:
                 await self.driver.main_tab.send(cdp.fetch.disable())
@@ -415,7 +449,6 @@ class CloudflareSolver:
         self._fetch_active = False
 
     async def check_proxy(self) -> int:
-        """Prove the proxy tunnel works and report the exit IP if visible."""
         self._install_user_agent_override()
         tab = self.driver.main_tab
 
@@ -434,7 +467,6 @@ class CloudflareSolver:
                 logging.debug("%s failed", url)
                 continue
 
-            # the tunnel carried a document, so the proxy works
             logging.info("Proxy reachable via %s", url)
 
             text = await tab.get_content()
@@ -487,30 +519,75 @@ class CloudflareSolver:
         return None
 
     async def detect_challenge(self) -> Optional[ChallengePlatform]:
-        html = await self.driver.main_tab.get_content()
+        try:
+            html = await self.driver.main_tab.get_content()
+        except Exception:
+            return None
+
         for platform in ChallengePlatform:
             if f"cType: '{platform.value}'" in html:
                 return platform
+
+        if self.last_status in (403, 503):
+            for marker in CHALLENGE_MARKERS:
+                if marker in html:
+                    logging.debug("Challenge marker %r found", marker)
+                    return ChallengePlatform.MANAGED
+
         return None
 
-    async def solve_challenge(self) -> None:
-        """Delegate to zendriver's maintained Cloudflare solver."""
+    async def wait_for_challenge(self, timeout: float) -> Optional[ChallengePlatform]:
         started = datetime.now()
-        tab = self.driver.main_tab
 
-        while (
-            self.extract_clearance_cookie(await self.get_cookies()) is None
-            and await self.detect_challenge() is not None
-            and (datetime.now() - started).seconds < self._timeout
-        ):
-            remaining = self._timeout - (datetime.now() - started).seconds
+        while (datetime.now() - started).total_seconds() < timeout:
+            if self.extract_clearance_cookie(await self.get_cookies()) is not None:
+                return None
+
+            platform = await self.detect_challenge()
+            if platform is not None:
+                return platform
+
+            await asyncio.sleep(0.5)
+
+        return None
+
+    async def dump_page(self, name: str = "cf_failure.html") -> str:
+        try:
+            html = await self.driver.main_tab.get_content()
+        except Exception as error:  # noqa: BLE001
+            return f"could not read page: {error}"
+
+        try:
+            with open(name, "w", encoding="utf-8") as handle:
+                handle.write(html)
+        except Exception as error:  # noqa: BLE001
+            logging.debug("could not write %s: %s", name, error)
+
+        return snippet(html)
+
+    async def solve_challenge(self) -> None:
+        tab = self.driver.main_tab
+        deadline = datetime.now() + timedelta(seconds=self._timeout)
+        attempt = 0
+
+        while datetime.now() < deadline:
+            if self.extract_clearance_cookie(await self.get_cookies()) is not None:
+                return
+
+            attempt += 1
+            remaining = (deadline - datetime.now()).total_seconds()
             if remaining <= 0:
                 break
 
+            logging.debug("Solve attempt %d, %.0fs left", attempt, remaining)
+
             try:
-                await tab.verify_cf(click_delay=2, timeout=min(10, remaining))
-            except Exception as error:  # noqa: BLE001
+                await tab.verify_cf(click_delay=2, timeout=min(10, max(remaining, 1)))
+            except BaseException as error:  # noqa: BLE001
                 logging.debug("verify_cf: %s", error)
+
+            if self.extract_clearance_cookie(await self.get_cookies()) is not None:
+                return
 
             await asyncio.sleep(random.uniform(0.4, 0.9) if self._humanize else 0.4)
 
@@ -552,6 +629,11 @@ async def run(args: argparse.Namespace) -> int:
 
     extra_headers = parse_headers(args.header)
 
+    if args.api_mode:
+        for name, value in API_MODE_HEADERS.items():
+            if not any(k.lower() == name.lower() for k in extra_headers):
+                extra_headers[name] = value
+
     proxy: Optional[Proxy] = None
     proxy_url = args.proxy or os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY")
     if proxy_url:
@@ -561,8 +643,14 @@ async def run(args: argparse.Namespace) -> int:
             logging.error("%s", error)
             return 2
 
+    headless = HEADLESS and not args.headed
+    keep_open = KEEP_OPEN or args.keep_open
+
+    if keep_open and headless:
+        logging.info("KEEP_OPEN with a headless browser: no window to look at.")
+
     logging.info("%s", BUILD)
-    logging.info("Launching %s browser...", "headed" if args.headed else "headless")
+    logging.info("Launching %s browser...", "headless" if headless else "headed")
     if proxy is not None:
         logging.info("Proxy: %s%s", proxy.url, " (with auth)" if proxy.has_auth else "")
 
@@ -571,7 +659,7 @@ async def run(args: argparse.Namespace) -> int:
         timeout=args.timeout,
         http2=not args.disable_http2,
         http3=not args.disable_http3,
-        headless=not args.headed,
+        headless=headless,
         no_sandbox=args.no_sandbox,
         browser_path=args.browser_path,
         proxy=proxy,
@@ -580,9 +668,13 @@ async def run(args: argparse.Namespace) -> int:
         content_type=content_type,
         extra_headers=extra_headers,
         humanize=args.humanize,
+        keep_open=keep_open,
     ) as solver:
         if args.check_proxy:
-            return await solver.check_proxy()
+            code = await solver.check_proxy()
+            if keep_open:
+                await asyncio.to_thread(input, "\nEnter zum Beenden... ")
+            return code
 
         logging.info("%s %s (%d byte body)...", args.method.upper(), args.url, len(body))
 
@@ -596,33 +688,50 @@ async def run(args: argparse.Namespace) -> int:
         clearance = solver.extract_clearance_cookie(all_cookies)
 
         if clearance is None and not solver.navigation_failed:
-            platform = await solver.detect_challenge()
-            if platform is None:
-                logging.error("No challenge detected and no cf_clearance present.")
-                return 1
+            if solver.last_status is not None:
+                logging.info("Document response status: HTTP %s", solver.last_status)
 
-            logging.info(CHALLENGE_MESSAGES[platform])
-            try:
-                await solver.solve_challenge()
-            except asyncio.TimeoutError:
-                pass
+            logging.info("Waiting up to %.0fs for a challenge...", CHALLENGE_GRACE)
+            platform = await solver.wait_for_challenge(CHALLENGE_GRACE)
 
             all_cookies = await solver.get_cookies()
             clearance = solver.extract_clearance_cookie(all_cookies)
 
-            if clearance is None:
+            if clearance is None and platform is None:
+                body_snippet = await solver.dump_page()
+                logging.info("Response body: %s", body_snippet)
+                logging.error(
+                    "No Cloudflare challenge on the page — the status above is the "
+                    "endpoint's own answer, not a challenge."
+                )
+                if keep_open:
+                    await asyncio.to_thread(input, "\nEnter zum Beenden... ")
+                return 1
+
+            if clearance is None and platform is not None:
+                logging.info(CHALLENGE_MESSAGES[platform])
                 try:
-                    html = await solver.driver.main_tab.get_content()
-                    with open("cf_failure.html", "w", encoding="utf-8") as handle:
-                        handle.write(html)
-                    logging.error("Page dumped to cf_failure.html for inspection")
-                except Exception:
+                    await solver.solve_challenge()
+                except asyncio.TimeoutError:
                     pass
+
+                all_cookies = await solver.get_cookies()
+                clearance = solver.extract_clearance_cookie(all_cookies)
+
+                if clearance is None:
+                    await solver.dump_page()
+                    logging.error("Challenge was not solved. Page in cf_failure.html")
 
         actual_user_agent = await solver.driver.main_tab.evaluate("navigator.userAgent")
 
-        if solver.last_status is not None:
-            logging.info("Document response status: HTTP %s", solver.last_status)
+        if clearance is not None:
+            result_snippet = await solver.dump_page("cf_result.html")
+            if solver.last_status is not None:
+                logging.info("Document response status: HTTP %s", solver.last_status)
+            logging.info("Page after clearance: %s", result_snippet)
+
+        if keep_open:
+            await asyncio.to_thread(input, "\nEnter zum Beenden... ")
 
     if clearance is None:
         logging.error("Failed to obtain a cf_clearance cookie.")
@@ -702,25 +811,30 @@ def main() -> None:
     parser.add_argument("--content-type", help="override the Content-Type header")
     parser.add_argument(
         "-H", "--header", action="append", default=[], metavar="'Name: value'",
-        help="extra request header (repeatable)",
+        help="extra request header (repeatable, overrides browser defaults)",
+    )
+    parser.add_argument(
+        "--api-mode", action="store_true",
+        help="send XHR-style Accept and Sec-Fetch headers instead of navigation ones",
     )
     parser.add_argument(
         "-ua", "--user-agent", default=DEFAULT_USER_AGENT,
         help="user agent (default: the fixed Chrome 83 string)",
     )
     parser.add_argument(
-        "-p", "--proxy", help="http/https/socks4/socks5 proxy URL (default: $HTTPS_PROXY / $HTTP_PROXY)"
+        "-p", "--proxy", help="HTTP proxy URL (default: $HTTPS_PROXY / $HTTP_PROXY)"
     )
     parser.add_argument("--proxy-auth", metavar="USER:PASS", help="proxy credentials")
     parser.add_argument(
         "--check-proxy", action="store_true",
         help="only prove the proxy works and report the exit IP, then exit",
     )
-    parser.add_argument("-t", "--timeout", type=float, default=60, help="solve timeout in seconds")
+    parser.add_argument("-t", "--timeout", type=float, default=90, help="solve timeout in seconds")
     parser.add_argument("-f", "--file", help="write clearance info to this JSON file")
     parser.add_argument("--disable-http2", action="store_true")
     parser.add_argument("--disable-http3", action="store_true")
-    parser.add_argument("--headed", action="store_true")
+    parser.add_argument("--headed", action="store_true", help="override HEADLESS for this run")
+    parser.add_argument("--keep-open", action="store_true", help="keep the browser open")
     parser.add_argument("--humanize", action="store_true", help="mouse path + timing jitter")
     parser.add_argument("--no-sandbox", action="store_true")
     parser.add_argument("--browser-path", help="path to the Chrome binary")
@@ -737,7 +851,7 @@ def main() -> None:
     logging.getLogger("zendriver").setLevel(logging.WARNING)
 
     if not args.url and not args.check_proxy:
-        parser.error("URL is required unless --check-proxy is used")
+        raise SystemExit("URL required unless --check-proxy is used")
 
     sys.exit(asyncio.run(run(args)))
 
