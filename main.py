@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import html as html_lib
 import json
 import logging
 import os
@@ -51,9 +52,12 @@ KEEP_OPEN = True
 
 # How long to wait for a challenge marker after the navigation.
 CHALLENGE_GRACE = 15.0
+CHALLENGE_POLL = 1.0
+
+# Entries kept per domain in the --file output (0 = unlimited).
+MAX_ENTRIES = 10
 
 CHALLENGE_MARKERS = (
-    "__shims.js",
     "cf-please-wait",
     "challenge-platform",
     "cdn-cgi/challenge-platform",
@@ -210,6 +214,51 @@ def literal_pattern(url: str) -> str:
     return url.replace("\\", "\\\\").replace("*", "\\*").replace("?", "\\?")
 
 
+def detect_block(html: str) -> Optional[Tuple[Optional[str], Optional[str]]]:
+    """Return (error code, ray id) if the page is a WAF block, not a challenge."""
+    if "_cf_chl_opt" in html or "cType: '" in html:
+        return None
+
+    title = re.search(r"<title>(.*?)</title>", html, re.I | re.S)
+    text = re.sub(r"<(script|style)\b.*?</\1>|<[^>]+>", " ", html, flags=re.I | re.S)
+    text = " ".join(html_lib.unescape(text).split())
+
+    code = re.search(r"\bError(?: code)?:? ?(10\d\d)\b", text, re.I)
+    ray = re.search(r"Ray ID:? ?([0-9a-f]{12,})", text, re.I)
+    attention = title is not None and "Attention Required" in title.group(1)
+
+    if not attention and not (code and ray):
+        return None
+
+    return (code.group(1) if code else None, ray.group(1) if ray else None)
+
+
+async def wait_for_enter() -> None:
+    """Cancellable replacement for input(); returns at once without a terminal."""
+    if not sys.stdin or not sys.stdin.isatty():
+        return
+
+    loop = asyncio.get_running_loop()
+    done = loop.create_future()
+
+    def on_input() -> None:
+        sys.stdin.readline()
+        if not done.done():
+            done.set_result(None)
+
+    print("\nEnter zum Beenden... ", end="", flush=True)
+    try:
+        loop.add_reader(sys.stdin.fileno(), on_input)
+    except NotImplementedError:  # Windows
+        input()
+        return
+
+    try:
+        await done
+    finally:
+        loop.remove_reader(sys.stdin.fileno())
+
+
 def snippet(text: str, limit: int = 400) -> str:
     return " ".join(text.split())[:limit]
 
@@ -267,6 +316,10 @@ class CloudflareSolver:
         self._handlers_added = False
         self.last_status: Optional[int] = None
         self.navigation_failed = False
+        self.block: Optional[Tuple[Optional[str], Optional[str]]] = None
+        # (status, from, to) of every document redirect that started at the target
+        self.redirects: List[Tuple[int, str, str]] = []
+        self._cf_ray: Optional[str] = None
 
         self.driver = zendriver.Browser(config)
 
@@ -310,6 +363,10 @@ class CloudflareSolver:
             ).netloc.lower():
                 return
             self.last_status = event.response.status
+            self._cf_ray = next(
+                (v for k, v in event.response.headers.items() if k.lower() == "cf-ray"),
+                None,
+            )
             logging.debug("Document response: HTTP %s", self.last_status)
         except Exception:
             pass
@@ -519,9 +576,21 @@ class CloudflareSolver:
         return None
 
     async def detect_challenge(self) -> Optional[ChallengePlatform]:
+        """Also records a WAF block in self.block. HTTP 200 is not even read."""
+        if self.last_status == 200:
+            return None
+
         try:
             html = await self.driver.main_tab.get_content()
         except Exception:
+            return None
+
+        block = detect_block(html)
+        if block is not None:
+            code, ray = block
+            if ray is None and self._cf_ray:
+                ray = self._cf_ray.split("-")[0]
+            self.block = (code, ray)
             return None
 
         for platform in ChallengePlatform:
@@ -546,8 +615,10 @@ class CloudflareSolver:
             platform = await self.detect_challenge()
             if platform is not None:
                 return platform
+            if self.block is not None or self.last_status == 200:
+                return None
 
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(CHALLENGE_POLL)
 
         return None
 
@@ -620,6 +691,24 @@ def parse_headers(raw: List[str]) -> Dict[str, str]:
         name, value = item.split(":", 1)
         headers[name.strip()] = value.strip()
     return headers
+
+
+def log_block(block: Tuple[Optional[str], Optional[str]]) -> None:
+    code, ray = block
+    logging.error(
+        "Blocked by a Cloudflare WAF rule, this is not a solvable challenge. "
+        "Error code: %s, Ray ID: %s",
+        code or "none shown",
+        ray or "none shown",
+    )
+
+
+def write_body(body: bytes, result_file: Optional[str]) -> None:
+    """Write the body.bin that the printed curl command refers to."""
+    path = os.path.join(os.path.dirname(result_file or ""), "body.bin")
+    with open(path, "wb") as handle:
+        handle.write(body)
+    logging.debug("Body written to %s", path)
 
 
 async def run(args: argparse.Namespace) -> int:
@@ -697,6 +786,13 @@ async def run(args: argparse.Namespace) -> int:
             all_cookies = await solver.get_cookies()
             clearance = solver.extract_clearance_cookie(all_cookies)
 
+            if clearance is None and solver.block is not None:
+                log_block(solver.block)
+                await solver.dump_page()
+                if keep_open:
+                    await wait_for_enter()
+                return 1
+
             if clearance is None and platform is None:
                 body_snippet = await solver.dump_page()
                 logging.info("Response body: %s", body_snippet)
@@ -720,7 +816,10 @@ async def run(args: argparse.Namespace) -> int:
 
                 if clearance is None:
                     await solver.dump_page()
-                    logging.error("Challenge was not solved. Page in cf_failure.html")
+                    if solver.block is not None:
+                        log_block(solver.block)
+                    else:
+                        logging.error("Challenge was not solved. Page in cf_failure.html")
 
         actual_user_agent = await solver.driver.main_tab.evaluate("navigator.userAgent")
 
