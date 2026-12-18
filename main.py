@@ -283,7 +283,6 @@ class CloudflareSolver:
         content_type: str,
         extra_headers: Dict[str, str],
         humanize: bool,
-        keep_open: bool,
     ) -> None:
         config = zendriver.Config(
             headless=headless, browser_executable_path=browser_path
@@ -307,7 +306,6 @@ class CloudflareSolver:
         self._extra_headers = extra_headers
         self._timeout = timeout
         self._humanize = humanize
-        self._keep_open = keep_open
         self._post_issued = False
         self._target = ""
         self._prepare: Optional[Callable[[Any], Any]] = None
@@ -324,14 +322,24 @@ class CloudflareSolver:
         self.driver = zendriver.Browser(config)
 
     async def __aenter__(self) -> "CloudflareSolver":
-        await self.driver.start()
+        try:
+            await self.driver.start()
+        except BaseException:
+            await self._stop()
+            raise
         return self
 
-    async def __aexit__(self, *_: Any) -> None:
-        if self._keep_open:
-            logging.debug("browser left open")
-            return
-        await self.driver.stop()
+    async def __aexit__(self, exc_type: Any, *_: Any) -> None:
+        if exc_type is not None:
+            # the browser may already be gone; its complaints are just noise
+            logging.getLogger("zendriver").setLevel(logging.CRITICAL)
+        await self._stop()
+
+    async def _stop(self) -> None:
+        try:
+            await self.driver.stop()
+        except Exception as error:  # noqa: BLE001
+            logging.debug("browser stop failed: %s", error)
 
     # -- CDP handlers ------------------------------------------------------- #
     async def _on_auth_required(self, event: AuthRequired) -> None:
@@ -565,12 +573,25 @@ class CloudflareSolver:
             await self._release_fetch()
 
     # -- cookies / challenge ------------------------------------------------ #
-    async def get_cookies(self) -> List[T_JSON_DICT]:
-        return [cookie.to_json() for cookie in await self.driver.cookies.get_all()]
+    async def get_cookies(self) -> Optional[List[T_JSON_DICT]]:
+        """None means the browser session is gone."""
+        try:
+            return [cookie.to_json() for cookie in await self.driver.cookies.get_all()]
+        except (ProtocolException, ConnectionError) as error:
+            logging.debug("could not read cookies: %s", error)
+            return None
+
+    async def require_cookies(self) -> List[T_JSON_DICT]:
+        cookies = await self.get_cookies()
+        if cookies is None:
+            raise ProtocolException("browser session lost")
+        return cookies
 
     @staticmethod
-    def extract_clearance_cookie(cookies: Iterable[T_JSON_DICT]) -> Optional[T_JSON_DICT]:
-        for cookie in cookies:
+    def extract_clearance_cookie(
+        cookies: Optional[Iterable[T_JSON_DICT]],
+    ) -> Optional[T_JSON_DICT]:
+        for cookie in cookies or ():
             if cookie["name"] == "cf_clearance":
                 return cookie
         return None
@@ -609,7 +630,8 @@ class CloudflareSolver:
         started = datetime.now()
 
         while (datetime.now() - started).total_seconds() < timeout:
-            if self.extract_clearance_cookie(await self.get_cookies()) is not None:
+            cookies = await self.get_cookies()
+            if cookies is None or self.extract_clearance_cookie(cookies) is not None:
                 return None
 
             platform = await self.detect_challenge()
@@ -642,7 +664,12 @@ class CloudflareSolver:
         attempt = 0
 
         while datetime.now() < deadline:
-            if self.extract_clearance_cookie(await self.get_cookies()) is not None:
+            cookies = await self.get_cookies()
+            if cookies is None or self.extract_clearance_cookie(cookies) is not None:
+                return
+
+            await self.detect_challenge()
+            if self.block is not None:
                 return
 
             attempt += 1
@@ -654,7 +681,7 @@ class CloudflareSolver:
 
             try:
                 await tab.verify_cf(click_delay=2, timeout=min(10, max(remaining, 1)))
-            except BaseException as error:  # noqa: BLE001
+            except Exception as error:  # noqa: BLE001
                 logging.debug("verify_cf: %s", error)
 
             if self.extract_clearance_cookie(await self.get_cookies()) is not None:
@@ -712,6 +739,23 @@ def write_body(body: bytes, result_file: Optional[str]) -> None:
 
 
 async def run(args: argparse.Namespace) -> int:
+    try:
+        return await _run(args)
+    except asyncio.CancelledError:  # Ctrl-C
+        return 130
+    except Exception as error:
+        # Ctrl-C also reaches Chrome, which can fail a command before the
+        # cancellation arrives
+        task = asyncio.current_task()
+        if getattr(task, "cancelling", lambda: 0)():
+            return 130
+        if isinstance(error, ProtocolException):
+            logging.error("Browser session failed: %s", error)
+            return 1
+        raise
+
+
+async def _run(args: argparse.Namespace) -> int:
     body, content_type = build_body(args)
     if args.content_type is not None:
         content_type = args.content_type
@@ -757,12 +801,11 @@ async def run(args: argparse.Namespace) -> int:
         content_type=content_type,
         extra_headers=extra_headers,
         humanize=args.humanize,
-        keep_open=keep_open,
     ) as solver:
         if args.check_proxy:
             code = await solver.check_proxy()
             if keep_open:
-                await asyncio.to_thread(input, "\nEnter zum Beenden... ")
+                await wait_for_enter()
             return code
 
         logging.info("%s %s (%d byte body)...", args.method.upper(), args.url, len(body))
@@ -773,7 +816,7 @@ async def run(args: argparse.Namespace) -> int:
             logging.error("Navigation timed out: %s", error)
             return 1
 
-        all_cookies = await solver.get_cookies()
+        all_cookies = await solver.require_cookies()
         clearance = solver.extract_clearance_cookie(all_cookies)
 
         if clearance is None and not solver.navigation_failed:
@@ -783,7 +826,7 @@ async def run(args: argparse.Namespace) -> int:
             logging.info("Waiting up to %.0fs for a challenge...", CHALLENGE_GRACE)
             platform = await solver.wait_for_challenge(CHALLENGE_GRACE)
 
-            all_cookies = await solver.get_cookies()
+            all_cookies = await solver.require_cookies()
             clearance = solver.extract_clearance_cookie(all_cookies)
 
             if clearance is None and solver.block is not None:
@@ -801,7 +844,7 @@ async def run(args: argparse.Namespace) -> int:
                     "endpoint's own answer, not a challenge."
                 )
                 if keep_open:
-                    await asyncio.to_thread(input, "\nEnter zum Beenden... ")
+                    await wait_for_enter()
                 return 1
 
             if clearance is None and platform is not None:
@@ -811,7 +854,7 @@ async def run(args: argparse.Namespace) -> int:
                 except asyncio.TimeoutError:
                     pass
 
-                all_cookies = await solver.get_cookies()
+                all_cookies = await solver.require_cookies()
                 clearance = solver.extract_clearance_cookie(all_cookies)
 
                 if clearance is None:
@@ -830,7 +873,7 @@ async def run(args: argparse.Namespace) -> int:
             logging.info("Page after clearance: %s", result_snippet)
 
         if keep_open:
-            await asyncio.to_thread(input, "\nEnter zum Beenden... ")
+            await wait_for_enter()
 
     if clearance is None:
         logging.error("Failed to obtain a cf_clearance cookie.")
@@ -952,7 +995,10 @@ def main() -> None:
     if not args.url and not args.check_proxy:
         raise SystemExit("URL required unless --check-proxy is used")
 
-    sys.exit(asyncio.run(run(args)))
+    try:
+        sys.exit(asyncio.run(run(args)))
+    except KeyboardInterrupt:
+        sys.exit(130)
 
 
 if __name__ == "__main__":
