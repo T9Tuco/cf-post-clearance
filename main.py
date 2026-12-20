@@ -312,6 +312,7 @@ class CloudflareSolver:
         self._class_patched = False
         self._fetch_active = False
         self._handlers_added = False
+        self._fetch_handlers_added = False
         self.last_status: Optional[int] = None
         self.navigation_failed = False
         self.block: Optional[Tuple[Optional[str], Optional[str]]] = None
@@ -343,24 +344,21 @@ class CloudflareSolver:
 
     # -- CDP handlers ------------------------------------------------------- #
     async def _on_auth_required(self, event: AuthRequired) -> None:
-        tab = self.driver.main_tab
         if event.auth_challenge.source == "Proxy" and self._proxy is not None:
-            await tab.send(
-                cdp.fetch.continue_with_auth(
-                    event.request_id,
-                    AuthChallengeResponse(
-                        response="ProvideCredentials",
-                        username=self._proxy.username,
-                        password=self._proxy.password,
-                    ),
-                )
+            response = AuthChallengeResponse(
+                response="ProvideCredentials",
+                username=self._proxy.username,
+                password=self._proxy.password,
             )
         else:
-            await tab.send(
-                cdp.fetch.continue_with_auth(
-                    event.request_id, AuthChallengeResponse(response="Default")
-                )
+            response = AuthChallengeResponse(response="Default")
+
+        try:
+            await self.driver.main_tab.send(
+                cdp.fetch.continue_with_auth(event.request_id, response)
             )
+        except Exception as error:  # noqa: BLE001
+            logging.debug("auth handling skipped: %s", error)
 
     async def _on_response(self, event: Any) -> None:
         try:
@@ -378,6 +376,17 @@ class CloudflareSolver:
             logging.debug("Document response: HTTP %s", self.last_status)
         except Exception:
             pass
+
+    async def _on_request_will_be_sent(self, event: Any) -> None:
+        previous = event.redirect_response
+        if previous is None or event.type_ != ResourceType.DOCUMENT:
+            return
+        start = self.redirects[-1][2] if self.redirects else self._target
+        # a 307/308 onto the same URL keeps method and body: nothing to report
+        if previous.status in (307, 308) and same_resource(previous.url, event.request.url):
+            return
+        if same_resource(previous.url, start):
+            self.redirects.append((previous.status, previous.url, event.request.url))
 
     async def _on_request_paused(self, event: RequestPaused) -> None:
         tab = self.driver.main_tab
@@ -429,7 +438,7 @@ class CloudflareSolver:
                     headers=[HeaderEntry(name=n, value=v) for n, v in merged.items()],
                 )
             )
-        except ProtocolException as error:
+        except Exception as error:  # noqa: BLE001 - stale request ids, closed session
             logging.debug("request handling skipped: %s", error)
 
     # -- browser setup ------------------------------------------------------ #
@@ -462,20 +471,25 @@ class CloudflareSolver:
             self._class_patched = False
 
     def _add_handlers(self) -> None:
-        if self._handlers_added:
-            return
-        self._handlers_added = True
-
         tab = self.driver.main_tab
-        tab.add_handler(RequestPaused, self._on_request_paused)
-        tab.add_handler(cdp.network.ResponseReceived, self._on_response)
-        if self._proxy is not None and self._proxy.has_auth:
-            tab.add_handler(AuthRequired, self._on_auth_required)
+
+        if not self._handlers_added:
+            self._handlers_added = True
+            tab.add_handler(cdp.network.ResponseReceived, self._on_response)
+            tab.add_handler(cdp.network.RequestWillBeSent, self._on_request_will_be_sent)
+
+        if not self._fetch_handlers_added:
+            self._fetch_handlers_added = True
+            tab.add_handler(RequestPaused, self._on_request_paused)
+            if self._proxy is not None and self._proxy.has_auth:
+                tab.add_handler(AuthRequired, self._on_auth_required)
 
     async def _enable_fetch(self) -> None:
         self._add_handlers()
         tab = self.driver.main_tab
 
+        # zendriver enables the domains of new handlers along with the next
+        # command (Fetch without any pattern), so ours has to come after that
         try:
             await tab.send(cdp.network.enable())
         except ProtocolException as error:
@@ -507,6 +521,10 @@ class CloudflareSolver:
     async def _release_fetch(self) -> None:
         if self._proxy is not None and self._proxy.has_auth:
             return
+        # with the handler left in place zendriver would re-enable Fetch for
+        # every request on the next command
+        self.driver.main_tab.remove_handlers(RequestPaused, self._on_request_paused)
+        self._fetch_handlers_added = False
         try:
             await self.driver.main_tab.send(cdp.fetch.disable())
         except Exception as error:  # noqa: BLE001
@@ -547,6 +565,22 @@ class CloudflareSolver:
         logging.error("No trace endpoint loaded — proxy unreachable or auth rejected.")
         return 1
 
+    async def resolve_redirect(self, url: str) -> str:
+        """Follow redirects with a plain GET and return where they end."""
+        self._install_user_agent_override()
+        await self.driver.get()
+        self._target = url
+        self._post_issued = True  # let the GET pass through unchanged
+        await self._rearm_fetch()
+        await self.driver.get(url)
+
+        final = self.redirects[-1][2] if self.redirects else url
+
+        self._post_issued = False
+        self.redirects = []
+        self.last_status = None
+        return final
+
     async def navigate(self, url: str) -> None:
         self._target = url
 
@@ -558,7 +592,7 @@ class CloudflareSolver:
         elif not self.driver.config.headless:
             await self.driver.main_tab._prepare_headless()
 
-        await self._enable_fetch()
+        await self._rearm_fetch()
         await self.driver.get(url)
 
         current = await self.driver.main_tab.evaluate("location.href")
@@ -568,6 +602,18 @@ class CloudflareSolver:
                 logging.error("Navigation failed — page did not load (proxy or DNS).")
             elif not same_resource(current, url):
                 logging.info("Landed on %s", current)
+
+        if self.redirects:
+            status, source, target = self.redirects[0][0], url, self.redirects[-1][2]
+            lost = (
+                " The request became a GET and the body was dropped."
+                if self._method == "POST" and any(r[0] in (301, 302, 303) for r in self.redirects)
+                else ""
+            )
+            logging.warning(
+                "Redirect (HTTP %s) from %s to %s.%s Try --resolve-redirect.",
+                status, source, target, lost,
+            )
 
         if self._post_issued:
             await self._release_fetch()
@@ -808,6 +854,12 @@ async def _run(args: argparse.Namespace) -> int:
                 await wait_for_enter()
             return code
 
+        if args.resolve_redirect:
+            final = await solver.resolve_redirect(args.url)
+            if final != args.url:
+                logging.info("Redirect resolved: %s -> %s", args.url, final)
+                args.url = final
+
         logging.info("%s %s (%d byte body)...", args.method.upper(), args.url, len(body))
 
         try:
@@ -973,6 +1025,14 @@ def main() -> None:
     )
     parser.add_argument("-t", "--timeout", type=float, default=90, help="solve timeout in seconds")
     parser.add_argument("-f", "--file", help="write clearance info to this JSON file")
+    parser.add_argument(
+        "--max-entries", type=int, default=MAX_ENTRIES,
+        help=f"entries kept per domain in --file, 0 = unlimited (default: {MAX_ENTRIES})",
+    )
+    parser.add_argument(
+        "--resolve-redirect", action="store_true",
+        help="follow redirects with a GET first and send the request to the final URL",
+    )
     parser.add_argument("--disable-http2", action="store_true")
     parser.add_argument("--disable-http3", action="store_true")
     parser.add_argument("--headed", action="store_true", help="override HEADLESS for this run")
