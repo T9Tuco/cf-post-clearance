@@ -942,6 +942,9 @@ async def _run(args: argparse.Namespace) -> int:
     type_flag = f'-H "Content-Type: {content_type}" ' if content_type else ""
     data_flag = "--data-binary @body.bin " if body else ""
 
+    if body:
+        write_body(body, args.file)
+
     logging.info("cf_clearance: %s", clearance["value"])
     logging.info("User agent: %s", actual_user_agent)
     logging.info(
@@ -969,7 +972,8 @@ async def _run(args: argparse.Namespace) -> int:
     local_tz = datetime.now(timezone.utc).astimezone().tzinfo
     expires_unix = clearance["expires"] - timedelta(days=365).total_seconds()
 
-    data.setdefault(clearance["domain"], []).append(
+    entries = data.setdefault(clearance["domain"], [])
+    entries.append(
         {
             "unix_timestamp": int(expires_unix),
             "timestamp": datetime.fromtimestamp(expires_unix, tz=local_tz).isoformat(),
@@ -987,8 +991,13 @@ async def _run(args: argparse.Namespace) -> int:
         }
     )
 
-    with open(args.file, "w", encoding="utf-8") as handle:
+    if args.max_entries > 0:
+        del entries[: -args.max_entries]
+
+    temporary = f"{args.file}.tmp"
+    with open(temporary, "w", encoding="utf-8") as handle:
         json.dump(data, handle, indent=4)
+    os.replace(temporary, args.file)
 
     return 0
 

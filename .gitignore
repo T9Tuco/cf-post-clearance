@@ -6,3 +6,5 @@ __pycache__/
 out.json
 cf_failure.html
 cf_result.html
+body.bin
+*.json.tmp
