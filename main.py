@@ -42,7 +42,7 @@ from zendriver.cdp.fetch import (
 from zendriver.cdp.network import ResourceType, T_JSON_DICT
 from zendriver.core.connection import Connection, ProtocolException
 
-BUILD = "cf-post-clearance build 20"
+BUILD = "cf-post-clearance build 21"
 
 # False shows the browser window. --headed overrides this without editing.
 HEADLESS = True
@@ -1025,7 +1025,7 @@ def main() -> None:
         help="user agent (default: the fixed Chrome 83 string)",
     )
     parser.add_argument(
-        "-p", "--proxy", help="HTTP proxy URL (default: $HTTPS_PROXY / $HTTP_PROXY)"
+        "-p", "--proxy", help="http/https/socks4/socks5 proxy URL (default: $HTTPS_PROXY / $HTTP_PROXY)"
     )
     parser.add_argument("--proxy-auth", metavar="USER:PASS", help="proxy credentials")
     parser.add_argument(
@@ -1046,7 +1046,7 @@ def main() -> None:
     parser.add_argument("--disable-http3", action="store_true")
     parser.add_argument("--headed", action="store_true", help="override HEADLESS for this run")
     parser.add_argument("--keep-open", action="store_true", help="keep the browser open")
-    parser.add_argument("--humanize", action="store_true", help="mouse path + timing jitter")
+    parser.add_argument("--humanize", action="store_true", help="randomize the pause between solve attempts")
     parser.add_argument("--no-sandbox", action="store_true")
     parser.add_argument("--browser-path", help="path to the Chrome binary")
     parser.add_argument("-ac", "--all-cookies", action="store_true")
